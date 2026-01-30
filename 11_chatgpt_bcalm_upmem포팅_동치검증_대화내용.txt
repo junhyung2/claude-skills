@@ -1,0 +1,135 @@
+================================================================================
+[BCALM의 UPMEM 포팅 - goodplace() 이전까지 동치성 검증] - 연구보고서 참고자료
+출처: ChatGPT 대화 (2026년 1월)
+================================================================================
+
+■ 검증 대상
+- 원본: BCALM (de Bruijn graph construction 알고리즘)
+- 포팅본: UPMEM SDK 기반 DPU 오프로드 버전
+- 검증 범위: goodplace() 함수 호출 이전까지의 파이프라인
+
+■ 동일하게 구현된 부분 (동치 조건)
+
+1. 2m-minimizer의 순서(랭크) 학습
+   - 원본: sortentry()에서 2m-mer 빈도를 세고 빈도 기준 정렬로 permutation 생성
+   - 포팅본: 동일하게 2m-window 빈도를 세고 g_hash2m permutation으로 랭크 적용
+   - 동일 정렬 규칙: 빈도 오름차순, 동률 시 code 오름차순
+
+2. leftmin/rightmin 정의
+   - 원본: (왼쪽 끝 2m, 오른쪽 끝 2m, 중간 창 최소)에서 랭크가 더 작은 것 선택
+   - 포팅본: lrmin_2m_hashed() 함수로 해시된 랭크 공간에서 동일 로직 구현
+
+3. 슈퍼버킷/버킷 분배 규칙
+   - 원본: min = min(leftmin, rightmin) → sb = min / 4^m
+   - 슈퍼버킷 내에서 minbutbiggerthan()으로 버킷 결정
+   - 포팅본: bucket_suffix_minbutbiggerthan() 함수로 동일 규칙 구현
+
+4. 호출 흐름
+   - 원본: createoutfile → sortentry → createbucket → compactbucket → goodplace()
+   - 포팅본: 동일한 버킷 분배 결과를 메모리 구조체로 구현
+
+■ 동치 성립을 위한 전제 조건
+
+1. 동일 데이터로 해시 순서 학습 필수
+   - 포팅본이 원본과 동일한 k-mer 집합으로 2m-mer 빈도 해시를 학습해야 함
+   - 동일 데이터 + 동일 정렬 규칙 ⇒ 동일 랭크
+
+2. 파일 I/O vs 메모리 구조 차이
+   - 원본: .bcalmtmp/ 파일들로 분배
+   - 포팅본: 메모리 내 구조체 배열로 분배
+   - 구현 방식만 다르고 분배 규칙은 동일
+
+3. 64비트 마스크 안전 처리
+   - 포팅본 DPU 코드는 (k-1)-mer 마스크를 64비트로 안전 처리 (UB 방지)
+   - 버킷 결정/분배 로직의 의미론은 변하지 않음
+
+■ 검증 방법론
+
+1. 입력 데이터 동기화
+   - 포팅본에서 k-mer 생성 시 bcalm input 포맷("KMER count")으로 덤프
+   - dump_kmers_as_bcalm_input() 함수 추가
+   - 형식: "KMER 1\n" (빈도는 1로 고정)
+
+2. 중간 결과 비교
+   - 각 k-mer에 대해 (leftmin, rightmin, min_any, sb, b) 덤프
+   - 원본: sortentry/createbucket 단계에서 로깅
+   - 포팅본: bucket_suffix_minbutbiggerthan 호출 직후 로깅
+   - (sb, b) 페어가 전 항목 일치하면 동치 확인
+
+■ BCALM 빌드 관련
+
+1. 컴파일 오류 해결
+   - ograph.h에서 uint64_t 미선언 오류 발생
+   - 해결: #include <stdint.h> 추가
+   - 추가 필요 시: #include <array>, #include <utility>
+
+2. Makefile
+   - CC=g++, CFLAGS= -Wall -O4 -std=c++0x -march=native
+   - 빌드: make clean && make
+   - 실행: ./bcalm input [output.dot] [l값]
+
+================================================================================
+[goodplace 로직 포팅 및 출력 불일치 문제] - 연구보고서 참고자료
+================================================================================
+
+■ goodplace 로직 개념
+- DPU에서 처리한 데이터를 호스트에서 받아 goodplace 판정 수행
+- 판정 기준: 체인의 양끝 (L, R) minimizer가 둘 다 현재 버킷의 full_min과 다르면 출력
+- 조건: (L != full_min) && (R != full_min)
+- 의미: 양끝 모두 이 버킷으로 더 compaction될 여지가 없을 때 출력
+
+■ DPU-Host 인터페이스
+- mram_group_lr[]: 그룹별 (left, right) minimizer를 64비트로 패킹
+- 패킹 형식: (uint64_t)L | ((uint64_t)R << 32)
+- 8바이트 단위로 MRAM에 기록
+
+■ 출력 불일치 문제 분석
+
+1. 증상
+   - 원본 bcalm: 단일 유니팁으로 정상 압축 (compacted.dot)
+   - 포팅본: 모든 버킷에서 "[skip] deferred by goodplace"로 출력 보류
+
+2. 원인 후보
+
+   (1) 단위 불일치 (full 2m id vs bucket-local id)
+   - 호스트: full_min = sb * NB_BUCKET + b (전체 2m 해시 랭크)
+   - DPU가 grp_lr에 기록한 L/R이 로컬 id(0..NB_BUCKET-1)일 가능성
+   - 또는 L/R이 항상 full_min과 같게 잘못 채워진 경우
+
+   (2) 복사/오프셋/정렬 문제
+   - dpu_copy_from() 시 길이/오프셋과 n_ids 불일치
+   - uint64_t 정렬(8B) 미스매치로 쓰레기값 발생 가능
+
+   (3) cid 정렬/매핑 오류
+   - 호스트의 n_ids (=max_id+1)와 DPU의 gid 불일치
+   - grp_lr[cid]가 다른 그룹의 L/R 참조
+
+3. 방어적 비교 패치 (단위 자동 감지)
+   - L/R이 0..NB_BUCKET-1 범위면 "로컬 비교"
+   - 그 외는 "풀 비교"로 판단
+   - looks_local = (L < NB_BUCKET) && (R < NB_BUCKET)
+
+■ 디버깅 체크리스트
+
+1. L/R vs full_min 로그 출력
+   - fprintf(fp, "[dbg] sb=%u b=%u full_min=%u L=%u R=%u\n", ...)
+
+2. 배열 길이 체크
+   - DPU의 gid와 호스트의 n_ids 일치 여부 확인
+
+3. 메모리 정렬 보장
+   - mram_group_lr가 8바이트 정렬인지 확인
+   - static __mram_noinit uint64_t mram_group_lr[MAX_GROUPS];
+
+■ 핵심 수정 포인트
+
+1. DPU task.c
+   - mram_group_lr[] 심볼 선언 및 8B 단위 기록
+   - 그룹별 head/tail에서 leftmin/rightmin 추출
+
+2. Host app.c
+   - MRAM_GROUP_LR_SYMBOL 정의 추가
+   - dpu_copy_from()으로 그룹별 (L,R) 읽기
+   - goodplace 판정 후 조건부 출력
+
+================================================================================

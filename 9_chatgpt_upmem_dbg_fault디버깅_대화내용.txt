@@ -1,0 +1,190 @@
+================================================================================
+[UPMEM SDK 환경에서 dBG 포팅 시 DPU Fault 디버깅] - 연구보고서 참고자료
+출처: ChatGPT 대화 (2025-09)
+================================================================================
+
+■ 배경 및 문제 상황
+- BCALM dBG 원본 코드를 UPMEM SDK 환경으로 포팅
+- 설계 목표: DPU 하나에 슈퍼버킷 내 세부 버킷 하나를 할당, 라운드로빈 처리
+- N_RECORDS=1500까지 정상 동작, 1600에서 DPU fault 발생
+- NR_DPUS와 데이터셋 크기 조합에 따라 fault 발생 패턴이 달라짐
+
+================================================================================
+
+■ DPU WRAM 메모리 사용량 분석
+
+● 버킷별 n(레코드 수)에 비례하는 WRAM 할당 항목:
+- 입력 레코드 복사 (recs): n × 16B (kmer 8B + left/right 4B씩)
+- prefix/suffix 4종 (pre/suf/pre_rc/suf_rc): 4 × (n × 8B) = 32nB
+- 체인 next 배열 (next_in_pre/next_in_pre_rc): 2 × (n × 4B) = 8nB
+- succ/pred 배열: 2 × (n × 4B) = 8nB
+- out_d/in_d 배열: 2 × (n × 2B) = 4nB
+- union-find parent 배열: n × 4B = 4nB
+- chain 링크 next/prev: 2 × (n × 4B) = 8nB
+- rep2id 배열: n × 4B = 4nB
+- gid_written 배열: n × 1B = 1nB
+- map 배열: n × 4B = 4nB
+
+● 고정 비용 (해시 테이블 헤드):
+- head_pre/head_pre_rc: T × 4B × 2
+- T = 2^ceil(log2(2n)), n=1500~1600 구간에서 T=4096 → 32KB 고정
+
+● 총 WRAM 사용량 추정:
+- 선형 항 합계: 약 89n Bytes
+- n=1500: 89×1500 + 32KB ≈ 165.5KB
+- n=1600: 89×1600 + 32KB ≈ 174.4KB
+
+================================================================================
+
+■ 라운드로빈 스케줄링 구현 확인
+
+● 호스트(app.c) 구현 방식:
+- 모든 (sb,b) 버킷 중 비어있지 않은 것만 refs[] 배열로 플래튼
+- NR_DPUS 크기의 DPU 세트 할당 및 로드
+- for (off = 0; off < total_buckets; off += NR_DPUS) 루프로 배치 구성
+- 각 라운드에서 refs[off + 0 ... off + batch-1]를 DPU 0..(batch-1)에 매핑
+
+● 결론: 배치 기반 라운드로빈(chunked round-robin) 패턴 정상 구현됨
+
+================================================================================
+
+■ Fault 원인 분석
+
+● 초기 가설: WRAM 힙 고갈(OOM)
+- n이 1600으로 증가하며 선형 WRAM 사용량이 약 10.5KB 증가
+- WRAM 힙 한계를 정확히 넘긴 것으로 추정
+- host에서는 MRAM 용량만 체크(MAX_RECORDS_MRAM), WRAM 한계 가드 없음
+
+● 추가 발견: 동일 n에서도 일부 버킷만 fault 발생
+- n=23인 버킷 중 round 66은 OK, round 71은 FAULT
+- fault 트리거는 "개수 n"이 아닌 "버킷 내용물(k-1 키 분포/해시 체인 패턴)"
+
+● 내용 의존 버그 가능성:
+- 배열 인덱스가 n 범위를 벗어남 (next[i] = j에서 j >= n)
+- 해시 테이블 체인에서 잘못된 head/next 접근
+- mem_alloc 실패 체크 누락 후 이어지는 접근
+- RC 처리/좌우 스왑 구간에서 매핑 불일치
+- rep2id[uf_find(i)]에서 초기화되지 않은 대표 참조
+
+================================================================================
+
+■ NR_DPUS와 데이터셋 크기 조합에 따른 현상
+
+● 관측된 패턴:
+- NR_DPUS=256, N=100000: 정상 동작
+- NR_DPUS=256, N=150000: fault 발생
+- NR_DPUS=128, N=100000: fault 발생
+- NR_DPUS=64, N=10000: 정상 동작
+
+● 원인 분석:
+1. 관측 타이밍 효과:
+   - libdpu 특성상 fault는 다음 API 호출 시점에 표면화
+   - 마지막 라운드에서 터지면 다음 API 호출이 없어 에러 미표시
+   - NR_DPUS가 커지면 라운드 수 감소 → 마지막 라운드 fault 미감지 확률 증가
+
+2. 버킷 분포 변화:
+   - 데이터셋 크기 변경 시 최대 버킷의 n과 분포(충돌 패턴)가 달라짐
+   - 특정 (sb,b)가 한쪽으로 뭉치며 n이 임계치 초과 가능
+
+3. 내용 의존 경계 버그:
+   - 인덱스/체인/UF 초깃값 같은 로직 버그는 특정 체인 패턴에서만 드러남
+   - 같은 n이라도 분포가 달라지면 버그가 나타났다 사라짐
+
+================================================================================
+
+■ 디버깅 기법
+
+● Host 측 런치 직후 즉시 진단:
+```c
+// dpu_launch 직후 추가
+DPU_FOREACH(dpus, dpu) {
+    dpu_log_read(dpu, stderr);  // DPU printf 로그 수집
+
+    uint8_t pulse = 0;
+    dpu_error_t pe = dpu_copy_from(dpu, MRAM_MAP_OUT_SYMBOL, 0, &pulse, 1);
+    // fault면 즉시 에러 반환
+
+    uint8_t status = 0;
+    dpu_error_t ps = dpu_copy_from(dpu, "mram_status", 0, &status, 1);
+    // 상태 바이트 읽기
+}
+```
+
+● DPU 측 단계별 상태 바이트 기록:
+```c
+__mram_noinit uint8_t mram_status;
+
+// 각 단계 직후 기록
+{ uint8_t s = 0x10; mram_write(&s, &mram_status, 1); }  // START
+{ uint8_t s = 0x18; mram_write(&s, &mram_status, 1); }  // after load
+{ uint8_t s = 0x20; mram_write(&s, &mram_status, 1); }  // after pre/suf
+{ uint8_t s = 0x40; mram_write(&s, &mram_status, 1); }  // degrees done
+{ uint8_t s = 0x60; mram_write(&s, &mram_status, 1); }  // before map write
+{ uint8_t s = 0xAA; mram_write(&s, &mram_status, 1); }  // SUCCESS
+{ uint8_t s = 0xEE; mram_write(&s, &mram_status, 1); }  // OOM/error
+```
+
+● 버킷 Top-N 크기 출력 (WRAM 임계 감시용):
+```c
+uint32_t maxn=0, maxi=0;
+for (uint32_t i=0; i<rp; i++) {
+    if (refs[i].n > maxn) { maxn=refs[i].n; maxi=i; }
+}
+fprintf(stderr, "[host] max bucket n=%u at (sb=%u,b=%u)\n",
+        maxn, refs[maxi].sb, refs[maxi].b);
+```
+
+================================================================================
+
+■ 해결 방안
+
+● A. 해시 테이블 크기 T 줄이기:
+- 현재: T = 2^ceil(log2(2n)) → 2n 기준
+- 개선: while (T < n) T <<= 1; → n 기준
+- 효과: head 배열 고정비 32KB → 16KB로 감소
+
+● B. 큰 배열을 MRAM으로 이동:
+- recs, pre/suf/pre_rc/suf_rc, succ/pred/next/prev, parent, rep2id, map
+- 대형/선형 접근은 MRAM에 두고 작은 워킹셋만 WRAM으로 타일링
+
+● C. 타일링/두 패스 처리:
+- n을 한 번에 다 처리하지 말고 타일 단위로 분할
+- 타일 경계에서 필요한 메타데이터만 유지
+- WRAM 상주량 상한 고정
+
+● D. 호스트 측 WRAM 가드 추가:
+- r->n에 대해 추정 WRAM 상한 계산
+- bytes(n) = 32KB + 89nB 근사
+- 기준 초과 시 버킷을 서브버킷으로 분할하여 여러 라운드에 분배
+
+● E. 경계 조건 방어 코드:
+- 모든 mem_alloc → NULL 체크 후 0xEE 기록하고 return
+- 해시 head/next 접근 전 인덱스 범위 검증
+- succ/pred/next/prev 접근 전 0 <= idx < n 강제
+- -2(ambiguous) 케이스에서 인덱스로 사용 금지
+
+================================================================================
+
+■ 핵심 교훈
+
+1. DPU fault는 다음 API 호출 시점에 표면화되므로, 런치 직후 즉시 진단 필수
+2. WRAM 사용량은 버킷별 n에 선형 비례하므로, 최대 버킷 크기 모니터링 필요
+3. 동일 n에서도 내용(해시 충돌 패턴)에 따라 fault 발생 가능
+4. NR_DPUS 변경 시 라운드 구성이 달라져 fault 관측 시점이 변동
+5. host에서 MRAM 상한만 체크하고 WRAM 상한 체크 누락 → 가드 추가 필요
+
+================================================================================
+
+■ 관련 파일 구조
+
+● Host 코드 (app.c):
+- 버킷팅: superbucket_t, bucket_t, bucket_ref_t 구조체
+- 라운드로빈: for (off = 0; off < total_buckets; off += NR_DPUS)
+- DPU 인터페이스: mram_rec_in, mram_map_out, DPU_INPUT_ARGUMENTS
+
+● DPU 코드 (task.c):
+- MRAM 심볼: mram_rec_in, mram_map_out, mram_group_lr, mram_status
+- 주요 배열: recs, pre/suf/pre_rc/suf_rc, head_pre/head_pre_rc
+- 알고리즘: 해시 체이닝 → 차수 계산 → 체인 구축 → Union-Find → 맵 출력
+
+================================================================================

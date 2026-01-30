@@ -1,0 +1,95 @@
+================================================================================
+[DSK k-mer 카운팅 도구 빌드 및 사용법] - 연구보고서 참고자료
+출처: ChatGPT 대화
+================================================================================
+
+■ k-mer 데이터와 FASTQ 관계
+- De Bruijn Graph 구축에 필요한 k-mer 빈도 데이터(예: AGCT 3)는 FASTQ 자체가 아님
+- FASTQ/FASTA 원시 리드에서 슬라이딩 윈도우로 k-mer를 추출 후 카운팅한 결과물
+- k-mer 카운팅 도구: Jellyfish, KMC, DSK 등
+
+■ k-mer 카운팅 도구 분류
+- 리드→그래프 내부 처리 타입: SPAdes, Velvet, ABySS (FASTQ 직접 입력)
+- k-mer 집합 입력 타입: BCALM2 (KMC/DSK 등으로 뽑은 solid k-mer 파일 입력)
+
+■ DSK 빌드 오류 해결 (cstdint 관련)
+- 원인: kff-cpp-api 서브모듈이 <cstdint>/<stdint.h> 미포함
+- 해결 방법 1 - 소스 패치:
+  cd ~/dsk/thirdparty/gatb-core/gatb-core/thirdparty/kff-cpp-api
+  sed -i '1i #include <stdint.h>' kff_io.hpp
+  sed -i '1i #include <stdint.h>' merge.cpp
+- 해결 방법 2 - 빌드 플래그:
+  cmake .. -DCMAKE_CXX_FLAGS="-include stdint.h"
+- <cstdint> 대신 <stdint.h> 권장 (전역 uint8_t 타입 호환성)
+
+■ DSK 빌드 명령어
+cd ~/dsk
+rm -rf build CMakeFiles CMakeCache.txt */CMakeFiles */CMakeCache.txt
+mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=11 -DCMAKE_CXX_STANDARD_REQUIRED=ON
+make -j"$(nproc)"
+
+■ DSK 테스트 방법
+- CMake 테스트: cd ~/dsk/build && ctest --output-on-failure
+- sh INSTALL 사용 시: CXXFLAGS="-include stdint.h" CFLAGS="-include stdint.h" sh INSTALL
+
+■ DSK 사용법
+# k-mer 카운팅
+./bin/dsk -file reads.fastq.gz -kmer-size 31 -abundance-min 2 -nb-cores 16 -out output_k31
+# HDF5 → 텍스트 덤프
+./bin/dsk2ascii -file output_k31.h5 -out kmers_31.txt
+
+■ NCBI 데이터 다운로드 옵션
+- Filter Runs: 비워둠 (특정 서브시퀀스 필터링 불필요)
+- Filtered/Clipped: 둘 다 해제
+- FASTQ 선택 권장 (품질값 유지, 추후 트리밍/필터링 가능)
+
+■ DSK 출력 해석
+- nb_kmers: 서로 다른(distinct) k-mer의 개수
+- 예: nb_kmers=6,970,713 → 고유 31-mer 약 697만 개
+
+■ k-mer 빈도 히스토그램 생성
+awk '{h[$2]++} END{for (c in h) print c,h[c]}' out_k31.txt | sort -n > hist.txt
+
+■ 커버리지(Coverage) 개념
+- 30×, 50× 등의 표기: 게놈의 각 위치가 평균 몇 번 읽혔는지
+- 계산: coverage = 총 리드 염기수 / 참조 게놈 크기
+- 예: 인간 게놈(3.1Gbp), 리드 합계 310Gbp → 100× coverage
+
+■ abundance-min (최소 빈도) 설정 가이드
+| 커버리지 범위 | 권장 abundance-min |
+|--------------|-------------------|
+| ≤5×          | 1                 |
+| 5-20×        | 2-3               |
+| 20-60×       | 3-5               |
+| 30-50×       | 2-3               |
+| 50-80×       | 3-5               |
+| 80-120×      | 5-8               |
+| ≥150×        | 8-15              |
+
+■ k 값 선택 가이드
+- 454 플랫폼 (평균 리드 100-200bp): k=21-31
+- Illumina 150bp PE: k=31-55 (고커버리지 시 k=55-75도 가능)
+- 저커버리지에서 큰 k는 그래프 단절 위험
+
+■ 컷오프 결정 원리
+- k-mer 빈도 히스토그램에서 "오류 피크(1회 근처)"와 "진짜 피크(coverage 근처)" 사이의 첫 로컬 최소값
+- 품질/어댑터 트리밍 선행 시 오류 피크 감소
+- 454/ONT/PacBio: 동일 커버리지라도 컷오프 낮게 설정
+
+■ 데이터 크기 증가 원인
+1. 압축 해제: .fastq.gz → 3-5배 증가
+2. 메모리 표현: 문자열(1B/base) + 품질(1B/base) + 메타데이터 + 버퍼
+3. k-mer화: 길이 L 리드 → (L-k+1)개 k-mer 생성
+4. 임시 파일: 버킷/정렬 중간 산출물 (입력 대비 1.5-6× 피크)
+
+■ 출력 파일 크기 추정
+- 텍스트 덤프: 고유 k-mer 수 × ~35B (31-mer, count<100 기준)
+- 바이너리: 고유 k-mer 수 × 10-16B
+- 예: 697만 개 → 텍스트 ~240MB, 바이너리 70-110MB
+
+■ 출력 파일 위치
+- 기본값: 명령 실행 디렉토리 (현재 작업 디렉토리)
+- 경로 지정: -out /path/to/outdir/output_name
+
+================================================================================

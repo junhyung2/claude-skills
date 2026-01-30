@@ -1,0 +1,34 @@
+================================================================================
+GenomicsBench Chain 분석 - 연구보고서 참고자료
+출처: ChatGPT 대화 (2026.01.28)
+================================================================================
+
+■ Chain 알고리즘 개요
+- Minimap2 내부의 핵심 연산 단계
+- Minimap2 단일 스레드 실행 시간 중 47.4% 차지
+- 용도: De-Novo Assembly, Read Alignment
+- 연산 구조: Dynamic Programming (1D DP)
+
+■ 마이크로아키텍처 병목 분석 (Intel Top-Down 기준)
+- 병목 비율 순서: Retiring > Front-End Bound > Bad Speculation > Back-End Core Bound > Memory-Bound
+- Memory-Bound가 가장 낮음 → 메모리 지연이 주요 병목이 아님
+- Front-End Bound + Bad Speculation이 주요 병목
+  → DP 루프의 복잡한 분기 구조, 분기 예측 실패가 원인
+
+■ Memory-Bound가 낮은 이유
+- Chain의 anchor 접근 패턴이 대체로 순차적(sequential)
+- 하드웨어 prefetcher가 잘 동작하여 DRAM 왕복 stall 감소
+- 캐시 계층(L2/L3)에서 대부분 해결됨
+
+■ 입력 데이터 규모
+- 평균 anchor 수: 37.5K, 최대: 313.2K (313,200개)
+- 메모리 사용량: 313.2K anchors 기준 약 7.2~9.6MB
+  (anchor 구조체 24~32B 가정)
+- L3 캐시에는 수용 가능, L1/L2에는 불가
+
+■ CPU 데이터 흐름
+[Disk] → [DRAM] → [L3] → [L2] → [L1] → [Register] → [ALU]
+- 하드웨어 prefetch로 순차 접근 시 자동으로 다음 캐시 라인 로드
+- 소프트웨어 prefetch는 불규칙 접근 시에만 필요
+
+================================================================================

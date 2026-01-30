@@ -1,0 +1,64 @@
+================================================================================
+GenomicsBench debruijn.cpp 코드 분석 - 연구보고서 참고자료
+출처: ChatGPT 대화 (2026.01)
+================================================================================
+
+■ 코드 목적
+- De novo assembly가 아닌 variant calling용 DBG 구축
+- 참조(reference)와 리드(read)를 동일 그래프에 색상(color)으로 구분하여 삽입
+- 변이 검출: 리드에만 존재하거나 참조에만 존재하는 k-mer 비교
+
+■ 색상 상수 (노드 출처 표시)
+- REF = 1: 참조에서만 관측된 k-mer
+- READ = 2: 리드에서만 관측된 k-mer
+- REF_AND_READ = 3: 둘 다에서 관측 (비트 OR 연산)
+
+■ 전체 처리 흐름
+1. 입력: BAM(정렬된 리드) + FASTA(참조 서열) + region 지정
+2. 구간을 ~1500bp 윈도우로 분할
+3. 각 윈도우마다:
+   - createDeBruijnGraph()로 그래프 생성
+   - loadReferenceIntoGraph(): 참조 k-mer 삽입 (색상=REF)
+   - loadBAMDataIntoGraph(): 리드 k-mer 삽입 (색상=READ)
+   - 변이 경로(haplotype) 추출
+   - 그래프 폐기, 다음 윈도우로
+4. 윈도우 단위 OpenMP 병렬 처리
+
+■ 그래프 자료구조
+- 노드(Node): sequence(k-mer), kmerSize, position, colours, edges[4], weight
+- 엣지: 최대 4개 (A/C/G/T 방향), weight 누적
+- NodeDict: 해시 테이블 기반 k-mer → 노드 조회
+- allNodes 스택: 순회/해제용 노드 목록
+
+■ Haplotype 추출 과정
+- getVariantPathsThroughGraphFromNode() 함수
+- 리드 전용(READ) 경로를 확장하다가 참조로 복귀(REF_AND_READ)하면 버블 완성
+- 완성된 경로만 finishedPaths에 수집
+- createSequenceFromPath()로 경로 → 문자열 변환
+
+■ 품질 필터링
+- Read_IsQCFail(): BAM_FQCFAIL 플래그 체크
+- loadReadIntoGraph(): k-mer 내 최소 baseQ < minQual 또는 N 포함 시 스킵
+- 엣지 가중치에 품질값 반영
+
+■ 사이클 처리
+- 그래프에 사이클 발견 시 k-mer 크기 증가 후 재구축
+
+■ 벤치마크 특성 (논문 기준)
+- Platypus variant caller의 DBG 구축 구현 모델링
+- variant calling 전체 런타임의 60% 이상 차지
+- 입력 데이터셋: Platinum Genomes (BWA-MEM aligned), chr22
+
+■ 관련 용어
+- BAM: Binary Alignment/Map, 리드-참조 정렬 정보 이진 파일
+- 범위 질의: 특정 게놈 구간의 리드만 빠르게 추출
+- FASTA: 염기 서열 텍스트 포맷
+- k-mer: 길이 k의 부분 문자열 (기본값 k=15)
+- Haplotype: DBG traversal로 얻은 변이 후보 염기 서열 문자열
+
+■ UPMEM 포팅 관점
+- 호스트: BAM 파싱, 윈도우 분할, 품질 전처리
+- DPU 후보 커널: k-mer 슬라이딩, 해싱/삽입, 색상 OR, 가중치 누적
+- 구조 변경: char* → 오프셋/인덱스, k-mer 2-bit 패킹
+
+================================================================================

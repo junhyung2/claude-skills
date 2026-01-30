@@ -1,0 +1,129 @@
+================================================================================
+BCALM 코드 분석 및 UPMEM 포팅 검토 - 연구보고서 참고자료
+출처: ChatGPT 대화
+================================================================================
+
+■ BCALM 전체 실행 흐름
+
+main
+→ createoutfile(input, output, k, m)
+  → sortentry(..., m_mer_count=true)     // m-mer 빈도 수집
+  → create_hash_function_from_m_mers()   // 해시 함수 생성
+  → sortentry(..., create_buckets=true)  // 슈퍼버킷 분할
+  → for 각 슈퍼버킷: createbucket()      // 버킷 세분화
+  → for 각 버킷: compactbucket()
+      • graph.addvertex() + addleft/rightmin()
+      • graph.debruijn()                  // 간선 구축
+      • graph.compressh()                 // 유니티그 압축
+      • goodplace()                       // 다음 버킷/최종 출력
+
+■ 파일별 역할
+
+1. main.cpp
+   - CLI 인자 처리: <input> [output.dot] [minimizer length]
+   - 자동 k 추정: detectk() - 입력 첫 토큰 길이
+   - ulimit 검사 후 createoutfile() 호출
+
+2. lm.cpp / lm.h (입출력/버킷 파이프라인)
+   - minimizer 해시값 → 10자 고정폭 문자열 변환
+   - sortentry(): k-mer에서 좌/우 minimizer 계산 → 슈퍼버킷 분할
+   - createbucket(): 슈퍼버킷 → 실제 버킷 세분화
+   - compactbucket(): 버킷 내 dBG 구축/압축 → 결과 라우팅
+   - 긴 노드는 태그(+<id>+)로 치환, tags 파일에 중간 시퀀스 저장
+
+3. ograph.cpp / ograph.h (그래프와 압축 로직)
+   - graph 구조체: nodes, neighbor[i].list, leftmins/rightmins
+   - debruijn(): suffix/prefix k-1로 해시맵 → 이웃 타입 1~4 부여
+   - becompacted(): in/out-degree=1 조건 + minimizer 경계 확인
+   - compact(): 타입별 문자열 병합 (정방향/역상보 연장)
+   - compressh(bucket_id): 버킷 내에서만 압축 허용
+   - reverse(): 사전순 작은 쪽으로 표준화
+
+4. debug.cpp / debug.h
+   - detectk(): 첫 토큰 길이로 k 추정
+   - testulimit(): 파일 디스크립터 제한 검사
+   - fastatodot(): FASTA → 노드 나열 파일 (디버그용)
+   - checkfile(): 두 결과 파일 대조
+
+■ 핵심 자료구조
+
+- graph.nodes: 문자열 노드 (k-mer 또는 확장 문자열)
+- graph.neighbor[i].list: (이웃노드id, 타입) × 8슬롯
+  - 타입 1~4: 방향/보완 여부 표현
+- leftmins/rightmins: 각 노드의 좌/우 minimizer 값
+
+■ 이웃 타입 (debruijn)
+- (1) 정방향-정방향 인접
+- (2) node → RC(node2) 형
+- (3) RC(node) → node2 형
+- (4) 반대쪽 표시
+
+■ 압축 수행 (compact) - 타입별 새 문자열 생성
+- (1) new = node + son[k-1:]        // 정방향 연장
+- (2) new = node + RC(son)[k-1:]
+- (3) new = RC(node) + son[k-1:]
+- (4) new = son + node[k-1:]
+
+■ 입력/출력 포맷
+- 입력: 줄마다 "kmer<공백>숫자" (숫자는 무시)
+- 중간 산출: .bcalmtmp/ 아래
+  - z<id>: 슈퍼버킷 파일 (kmer + leftmin + rightmin + ';')
+  - tags: 긴 노드의 중간 시퀀스
+- 최종 출력: 압축된 유니티그 문자열 (';' 구분)
+
+■ Minimizer 기반 샤딩 전략
+- k-mer의 좌/우 끝에서 가장 작은 해시값 기록
+- 동일 버킷 내에서만 dBG 구축/압축 → 메모리 피크 감소
+- 버킷 경계 넘는 압축은 accordtomin()으로 방지
+
+■ thirdparty 디렉토리
+- 외부 라이브러리 소스코드 벤더링 폴더
+- concurrentqueue.h: moodycamel의 MPMC 락-프리 큐 (헤더 온리)
+- ThreadPool.h: 스레드풀 (thread_id 전달 수정 버전)
+
+■ UPMEM 포팅 시 thirdparty 호환성
+
+┌─────────────────┬──────────────────────────────┬──────────────────────────────┐
+│ 라이브러리      │ 호스트 (CPU)                 │ DPU                          │
+├─────────────────┼──────────────────────────────┼──────────────────────────────┤
+│ concurrentqueue │ 그대로 사용 가능             │ 사용 불가                    │
+│ ThreadPool      │ 그대로 사용 가능             │ 사용 불가                    │
+└─────────────────┴──────────────────────────────┴──────────────────────────────┘
+
+- DPU 불가 이유:
+  1. C++ 런타임/STL 없음 (libstdc++, 예외, RTTI)
+  2. std::atomic 미지원 (MRAM 원자적 RMW 불가)
+  3. 스레딩 모델 상이 (OS 스레드 vs tasklet 협력 실행)
+  4. WRAM 용량 제약 (~64KB)
+
+■ DPU 내부 큐 필요 시 대안
+- SPSC 고정 크기 링버퍼 (C 구현)
+- volatile head/tail + SDK mutex/barrier로 보호
+- MRAM보다 WRAM에 배치 권장
+
+■ "removed lock for writing to glue" 의미
+- glue: 버킷 경계 넘는 유니티그 접합 정보
+- 이전: 여러 스레드가 하나의 glue 파일에 mutex로 직렬화
+- 변경: 락 제거, 스레드별 로컬 버퍼 후 머지 방식으로 개선
+
+■ 업로드 코드 세트 상태
+- 핵심 알고리즘 (lm.cpp, ograph.cpp, debug.cpp): 포함됨
+- main.cpp: 중간 잘림 → 컴파일 불가
+- makefile: 규칙 누락
+- bcalm_1.*: GATB-core 의존, 별도 빌드 필요
+
+■ 최소 동작용 main.cpp 골격
+```cpp
+#include "lm.h"
+#include "debug.h"
+
+int main(int argc, char** argv) {
+  // 인자 파싱: input, output, m
+  if (!testulimit(300)) return 1;
+  int k = detectk(input);
+  createoutfile(input, output, k, m);
+  return 0;
+}
+```
+
+================================================================================
